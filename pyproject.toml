@@ -1,0 +1,28 @@
+[project]
+name = "one-more-click"
+version = "0.1.0"
+description = "One More Click: compressing cached SAM image embeddings, measured in corrective clicks"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "constriction>=0.5.0",
+    "einops>=0.8.2",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "omegaconf>=2.4.0",
+    "onnx>=1.23.2",
+    "onnxsim>=0.8.1",
+    "opencv-python-headless>=5.1.0.95",
+    "pillow>=13.0.0",
+    "pycocotools>=2.0.11",
+    "scikit-learn>=1.9.1",
+    "scipy>=1.18.1",
+    "segment-anything",
+    "timm>=1.0.31",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "tqdm>=4.70.1",
+]
+
+[tool.uv.sources]
+segment-anything = { git = "https://github.com/facebookresearch/segment-anything.git" }

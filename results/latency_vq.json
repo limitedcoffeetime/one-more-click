@@ -1,0 +1,54 @@
+{
+ "threads": 4,
+ "device": "cpu",
+ "n_images": 100,
+ "codec": "vq_sens_8",
+ "timings": {
+  "write_vq": {
+   "median_ms": 2.876520389690995,
+   "p95_ms": 3.164254734292626,
+   "mean_ms": 3.019305826164782
+  },
+  "reopen_vq": {
+   "median_ms": 0.5254794377833605,
+   "p95_ms": 0.5886621773242952,
+   "mean_ms": 0.5326012847945094
+  },
+  "write_packed": {
+   "median_ms": 31.622667331248522,
+   "p95_ms": 32.291092979721725,
+   "mean_ms": 31.874289200641215
+  },
+  "reopen_packed": {
+   "median_ms": 32.65062510035932,
+   "p95_ms": 32.92705644853413,
+   "mean_ms": 32.70216144000491
+  },
+  "filter": {
+   "median_ms": 3.239791840314865,
+   "p95_ms": 3.473783517256379,
+   "mean_ms": 3.2797955395653844
+  },
+  "filter_big": {
+   "median_ms": 10.675958124920726,
+   "p95_ms": 12.365064001642168,
+   "mean_ms": 10.88412169367075
+  }
+ },
+ "bytes_per_image": 32768,
+ "packed_bytes_per_image": 16179.08,
+ "packed_vs_simulated_max_abs_diff": 0.0,
+ "shared_bytes": {
+  "codebooks_fp16": 32768,
+  "transform_fp16": 66048,
+  "context_model": 526384,
+  "filter_fp16": 431168,
+  "filter_big_fp16": 2853248
+ },
+ "shared_total": 1056368,
+ "peak_rss_mb": {
+  "encoder": 931.015625,
+  "fp16": 740.859375,
+  "packed": 747.875
+ }
+}

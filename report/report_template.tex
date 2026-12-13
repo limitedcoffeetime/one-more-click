@@ -1,0 +1,574 @@
+\documentclass{article}
+\usepackage[preprint]{neurips_2026}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\definecolor{ours}{RGB}{31,119,200}
+\definecolor{oursbg}{RGB}{226,238,250}
+\definecolor{boxgray}{RGB}{120,120,120}
+\definecolor{boxbg}{RGB}{244,244,244}
+\DeclareMathOperator{\tr}{tr}
+\setlength{\tabcolsep}{4.5pt}
+
+\title{One More Click: Preserving Corrective Clicks\\in Compressed Image Embeddings}
+
+\author{%
+  David Delatorre \\
+  Massachusetts Institute of Technology \\
+  \And
+  Kedus Yared \\
+  Massachusetts Institute of Technology \\
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Interactive segmentation tools built on the Segment Anything Model (SAM) run the image encoder once and cache its
+embedding, so that every later click needs only the small mask decoder. For EfficientViT-SAM-L0 that cache is 2~MiB per
+image in 16-bit floats, <<JPEGX>> times the size of the JPEG it was computed from. We ask how small the cache can be made
+before it costs the annotator one more click. Our codec keeps the directions of the embedding that the mask decoder is
+sensitive to, measured by back-propagating through the frozen decoder on recorded clicks, stores them with vector
+codebooks, packs the indices losslessly, and applies a small clean-up filter when the image is reopened. On held-out COCO
+images that were each used once, a <<KB8>>~KiB cache (<<R8>>$\times$ smaller) costs <<C8CI>> simulated clicks per object
+to reach 85\% IoU, and a <<KB4>>~KiB cache (<<R4>>$\times$ smaller) costs <<C4CI>>, against <<FP4>> clicks for the
+uncompressed cache (brackets are 95\% bootstrap intervals). The <<PCAKB>>~KiB PCA baseline with scalar codes costs
+<<PCACOST>> additional clicks. On a four-thread CPU benchmark, reopening the <<KB8>>~KiB cache with its filter takes
+about <<REOPEN>>~ms (sum of component medians), versus <<ENC>>~ms to recompute the embedding. The <<KB4>>~KiB setting
+uses a larger shared filter (<<SH_FBIG>>~MiB and <<FILT_BIG_MS>>~ms for filtering alone). We also evaluate the
+<<KB8>>~KiB codec before filtering on GrabCut, Berkeley and DAVIS with all parameters fitted on COCO.
+\end{abstract}
+
+\begin{center}
+\textbf{Code and demo:} \url{https://github.com/limitedcoffeetime/one-more-click}
+\end{center}
+
+\section{Introduction}
+
+In interactive segmentation a person outlines an object by clicking on it. The model returns a mask after every click,
+and a wrong mask costs the person another click. The Segment Anything Model (SAM)~\citep{kirillov2023sam} made this
+practical at scale by splitting the work in two: a large image encoder that runs once per image and produces an
+embedding, and a small mask decoder that turns the embedding and the clicks into a mask. Annotation tools exploit the
+split by caching the embedding. Once it is cached, every click is served by the decoder alone, and an image can be
+closed and reopened without running the encoder again.
+
+The cache is large. For EfficientViT-SAM-L0~\citep{zhang2024efficientvitsam} the embedding has 256 channels on a
+$64 \times 64$ grid, which is 2~MiB per image in 16-bit floats (FP16), <<JPEGX>> times the average JPEG in our data
+(<<JPEGKB>>~KiB). A dataset of one million images therefore carries about 1.9~TiB of cache, and a server that computes embeddings
+for a browser client has to send 2~MiB for every image it opens. The alternative, keeping only the JPEG and re-running
+the encoder whenever an image is opened, takes <<ENC>>~ms on a CPU even with this efficient encoder.
+
+This report asks how small the cache can be made before it costs the annotator one more click. We measure compression in
+that unit, the number of clicks needed to reach 85\% intersection over union (IoU), because it is the cost the annotator
+pays. We initially tried giving more bytes to image regions where a corrective click was likely to change the mask.
+Learned tile ranking saved <<TILE_UNI>> clicks per object on the PCA baseline, but only <<RANK_VQ>> over the
+uniform vector codec. We kept uniform allocation in the final design
+(Section~\ref{sec:regions}).
+
+Our codec uses gradients through the frozen SAM decoder to choose which feature directions to retain. At a matched
+unpacked size, replacing scalar codes with product quantization gives the largest improvement in our ablation, and
+changing from PCA to the decoder-aware basis yields a further gain. Lossless packing reduces the storage cost, and
+a shared filter recovers part of the quantization loss when an image is reopened. We measure the resulting trade-off
+in cache size, simulated clicks and CPU reopen time.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.74\linewidth]{../figures/masks.pdf}
+  \caption{One click on a COCO object (green dot). Blue is the mask SAM returns and the dashed line is the true
+  outline. With the 2~MiB cache and with our <<KB4>>~KiB cache the mask matches the object. With the PCA baseline at
+  <<PCAKB>>~KiB the mask misses the body of the dog, and the annotator has to click again. The figure labels use MB and KB for MiB and KiB, respectively.}
+  \label{fig:masks}
+\end{figure}
+
+\section{Background and related work}
+
+\paragraph{Interactive segmentation and its evaluation.}
+Click-based interactive segmentation is evaluated with simulated clicks~\citep{xu2016dios}. The simulated annotator
+places the first click inside the object and each later click in the largest error region of the current mask, and the
+metric is the number of clicks (NoC) needed to reach a target IoU, usually 85\% or
+90\%~\citep{sofiiuk2022ritm,liu2023simpleclick}. SAM places its evaluation points in the same
+way~\citep{kirillov2023sam}. We use this protocol, on COCO~\citep{lin2014coco} and on three benchmarks that are standard
+for it: GrabCut~\citep{rother2004grabcut}, Berkeley~\citep{martin2001bsd,mcguinness2010berkeley} and
+DAVIS~\citep{perazzi2016davis}.
+Real annotators click less precisely than the simulation assumes~\citep{antonov2024rclicks}, which is the main limit
+of our evaluation (Section~\ref{sec:limits}).
+
+\paragraph{Efficient SAM.}
+Most work on making SAM efficient replaces the image encoder with a lighter one, as MobileSAM~\citep{zhang2023mobilesam}
+and EfficientViT-SAM~\citep{zhang2024efficientvitsam} do; the latter builds on
+EfficientViT~\citep{cai2023efficientvit}. That work lowers the time to compute the embedding. Our work is complementary:
+we lower the size of the embedding once it has been computed, and we use EfficientViT-SAM so that re-running the encoder
+is as strong an alternative as it can be.
+
+\paragraph{Quantization and entropy coding.}
+The components of our codec are established tools of model compression, here applied to an activation instead of to
+weights. Deep Compression~\citep{han2016deepcompression} quantizes weights with $k$-means codebooks and entropy-codes the
+result. Product quantization~\citep{jegou2011pq,ge2014opq} splits a vector into groups and gives each group its own
+codebook, which makes large effective codebooks affordable. Arithmetic and range
+coding~\citep{rissanen1979arithmetic} store a symbol in close to $-\log_2$ of its probability under a model, and we use
+the range coder of the \texttt{constriction} library~\citep{bamler2022constriction}.
+
+\paragraph{Sensitivity-aware and task-aware compression.}
+Using second-order information about a loss to decide what to keep goes back to Optimal Brain
+Damage~\citep{lecun1989obd}. Hessian-aware quantization~\citep{dong2019hawq} uses it to assign bit widths to layers, and
+\citet{choi2017limit} show that a Hessian-weighted distortion is the right objective for $k$-means quantization of
+weights. We use the same kind of information for a different decision: which linear directions of a cached activation to
+store. Compressing intermediate features for a downstream network has been studied for collaborative
+inference~\citep{choi2018featurecompression,cohen2021lightweight}, with encoders retrained to produce compressible
+features~\citep{matsubara2022supervised} and with distortion measures that account for the downstream
+network~\citep{fernandez2026wrapper}, and learned image codecs optimize rate and distortion end to
+end~\citep{balle2018hyperprior}. Our codec is simpler: a linear transform, table look-ups and a small convolutional
+filter, with SAM left frozen.
+
+\paragraph{SAM embeddings as data.}
+Work on quantizing SAM targets its weights and activations inside the network, and edge--cloud systems for SAM move
+embeddings between machines without compressing them~\citep{lu2024samedge}. To our knowledge, the cached embedding
+itself has not been treated as the object to compress, with the cost measured in the annotator's clicks.
+
+\section{Method}
+\label{sec:method}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\footnotesize, node distance=3.2mm,
+  box/.style={draw=boxgray, line width=0.4pt, rounded corners=2pt, fill=boxbg, align=center, minimum height=8.5mm, text width=19mm, inner sep=1.5pt},
+  key/.style={box, draw=ours, fill=oursbg}, arr/.style={-{Latex[length=1.6mm]}, line width=0.5pt}]
+  \node[box] (e) {Embedding\\2 MiB};
+  \node[key, right=of e] (b) {Decoder-aware\\basis};
+  \node[key, right=of b] (v) {Vector\\codebooks};
+  \node[key, right=of v] (p) {Lossless\\packing};
+  \node[box, right=of p] (c) {Cache\\<<KB4>> to <<KB8>> KiB};
+  \draw[arr] (e) -- (b); \draw[arr] (b) -- (v); \draw[arr] (v) -- (p); \draw[arr] (p) -- (c);
+  \node[box, below=9mm of e] (c2) {Cache};
+  \node[box, right=of c2] (u) {Unpack};
+  \node[key, right=of u] (f) {Clean-up\\filter};
+  \node[box, right=of f] (d) {Frozen mask\\decoder};
+  \node[box, right=of d] (m) {Mask};
+  \draw[arr] (c2) -- (u); \draw[arr] (u) -- (f); \draw[arr] (f) -- (d); \draw[arr] (d) -- (m);
+  \node[below=4mm of d, inner sep=1pt] (k) {clicks};
+  \draw[arr] (k) -- (d);
+  \node[anchor=south west, inner sep=0pt] at ([yshift=1.2mm]e.north west) {\textbf{Store}, once per image};
+  \node[anchor=south west, inner sep=0pt] at ([yshift=1.2mm]c2.north west) {\textbf{Reopen}, skips the encoder};
+\end{tikzpicture}
+\caption{The codec. Blue boxes are the parts introduced here. The encoder and the mask decoder of SAM are frozen.}
+\label{fig:pipeline}
+\end{figure}
+
+\paragraph{Setting.}
+The encoder maps an image to an embedding $E \in \mathbb{R}^{C \times H \times W}$ with $C = 256$ and $H = W = 64$. We
+write $x_i \in \mathbb{R}^{C}$ for the vector at grid position $i$, so an image is $N = 4096$ such vectors. The mask
+decoder maps $E$ and a prompt (the clicks so far and the previous mask) to mask logits, and $p$ denotes the resulting
+per-pixel mask probabilities. A codec stores a compressed representation of $E$ and returns an approximation $\hat{E}$
+when the image is reopened. Figure~\ref{fig:pipeline} shows the five parts of ours.
+
+\subsection{Decoder sensitivity}
+We want to know which directions of $x_i$ change the masks. For that we record full-precision decoder calls on the
+fitting images, and for each call we back-propagate a random projection of the mask probabilities to the embedding,
+\begin{equation}
+  g = \frac{\partial \langle r, p \rangle}{\partial E}, \qquad
+  G = \mathbb{E}\Big[\, \sum_{i=1}^{N} g_i\, g_i^{\top} \Big] \in \mathbb{R}^{C \times C},
+  \label{eq:G}
+\end{equation}
+where $g_i \in \mathbb{R}^{C}$ is the gradient at position $i$ and the expectation is over probes, calls, objects and
+images. The probe $r$ is Gaussian noise with one entry per mask pixel and variance $w$, where $w$ puts half of its
+weight on the error region that the click was correcting and half on the rest of the image. Since
+$\mathbb{E}_r[g\,g^{\top}] = J^{\top} \mathrm{diag}(w)\, J$ for the Jacobian $J$ of $p$ with respect to $E$, the matrix
+$G$ is a sum over positions of the diagonal blocks of a Gauss--Newton matrix: $v^{\top} G\, v$ adds up, over positions,
+the expected squared change of the masks when the embedding at that position is perturbed along channel direction $v$. Two probes per call
+are enough for a stable estimate, which avoids one backward pass per mask pixel. We accumulate $G$ over 4,617
+correction calls (clicks two to four of 1,539 objects) on the 850 fitting images.
+
+\subsection{Decoder-aware basis}
+Principal component analysis (PCA) keeps the $k$ directions that minimize the squared reconstruction error
+$\mathbb{E}\,\|x - \hat{x}\|^2$. We minimize the error that the decoder sees instead,
+\begin{equation}
+  \mathbb{E}\big[(x - \hat{x})^{\top} A\, (x - \hat{x})\big], \qquad A = \frac{G}{\tr(G)/C} + \lambda I ,
+  \label{eq:A}
+\end{equation}
+where $\lambda$ keeps some weight on plain reconstruction error, so that directions the decoder happened not to use on
+our sample are not discarded outright. The optimal rank-$k$ linear code for this objective is PCA in the coordinates
+transformed by $A^{1/2}$. With $\mu$ and $\Sigma$ the mean and covariance of $x$ on the fitting images, and $U_k$ the top
+$k$ eigenvectors of $A^{1/2} \Sigma A^{1/2}$, the code and its reconstruction are
+\begin{equation}
+  c = U_k^{\top} A^{1/2} (x - \mu), \qquad \hat{x} = \mu + A^{-1/2} U_k\, c .
+\end{equation}
+Euclidean distance between coefficient vectors $c$ is the $A$-weighted distance between the embeddings they decode to,
+so every later step that minimizes squared error on $c$ minimizes decoder-weighted error on $x$. We use $\lambda = 0.3$,
+chosen on the tuning images; $\lambda \to \infty$ recovers ordinary PCA.
+
+\subsection{Vector codebooks}
+At the byte budgets of interest a scalar quantizer has about two bits per coefficient, which wastes most of its levels on
+combinations of values that never occur. We use product quantization~\citep{jegou2011pq} instead. The first $k$
+coefficients are split into consecutive groups, and each group is replaced by the index of its nearest entry in a
+codebook of 256 entries, fitted with $k$-means on the fitting images. Every group costs one byte per position. Our main
+setting keeps $k = 64$ coefficients in eight groups of sizes $2, 2, 2, 4, 6, 8, 16, 24$, so the most important
+coefficients share a codebook with few others and are stored most precisely. That is 8 bytes per position and 32~KiB per
+image. Smaller settings use 4 and 2 bytes per position (Appendix~\ref{app:details}). Decoding is a table look-up and
+one matrix product.
+
+\subsection{Lossless packing}
+Neighboring positions of the grid often select the same or a related codebook entry, so the index maps are
+predictable. For each group we fit a static context model on the fitting images. It predicts the index $a$ at a position
+from the indices $a_n$ already decoded at its left, upper and upper-left neighbors as a product of experts,
+\begin{equation}
+  P(a \mid \text{neighbors}) \;\propto\; P(a) \prod_{n} \Big( \frac{P(a \mid a_n)}{P(a)} \Big)^{\beta_n},
+\end{equation}
+with one $256 \times 256$ table per group and exponents $\beta_n$ chosen by grid search on images held out from the
+table fit. A range coder~\citep{bamler2022constriction} then stores each index in close to $-\log_2 P$ bits. Positions
+are coded along anti-diagonals, so that the decoder always has the three neighbors and can process a whole diagonal in
+one vectorized call. The step is exactly invertible, so it changes the file size and leaves every mask unchanged. It
+halves the cache, from 32~KiB to <<KB8>>~KiB in the main setting. The PCA baseline is packed with a context model of the
+same form.
+
+\subsection{Clean-up filter}
+When an image is reopened, a small residual convolutional network $f$ is applied to the decoded embedding before the mask
+decoder sees it: $\tilde{E} = \hat{E} + f(\hat{E})$. The network has a $1 \times 1$ convolution to $h$ channels, $d$
+$3 \times 3$ convolutions with GELU activations, and a $1 \times 1$ convolution back to 256 channels that is initialized
+to zero. It is trained on the fitting images to predict the original embedding from the decoded one, with the error
+measured in the decoder-aware coordinates of Equation~\ref{eq:A}. The filter is shared by all images, so it adds
+nothing to the per-image cache. We use $h = 96, d = 2$ (0.2M weights) at 8 bytes per position and
+$h = 192, d = 4$ (1.4M weights) at 4 and 2 bytes per position, where there is more error to remove.
+
+\section{Experimental setup}
+\label{sec:setup}
+
+\paragraph{Model and data.}
+We use the public EfficientViT-SAM-L0 checkpoint~\citep{zhang2024efficientvitsam} with a $512 \times 512$ input. All
+codec parameters are fitted on 850 COCO~\citep{lin2014coco} training images, and all settings (the value of $\lambda$,
+the group layouts, the filter sizes) are chosen on 150 further training images. Results are reported on four disjoint
+sets of 500 COCO validation images with <<N1>>, <<N2>>, <<N3>> and <<N4>> objects. Each set was evaluated once, after the
+settings for the experiment it serves were frozen: the first for the rate curve, the second for the comparison at a matched
+unpacked size, the third and fourth for the clean-up filter. We sample up to two objects per image among annotations that are
+not crowds and cover at least 1,024 pixels. For transfer we use GrabCut (50 objects), Berkeley (100) and DAVIS (345)
+with the codec exactly as fitted on COCO.
+
+\paragraph{Simulated annotator and metric.}
+The first click is placed at the point of the object farthest from its boundary and is identical for every cache. Each
+later click is placed at the point farthest from the boundary of the largest error region of that cache's current mask,
+as a positive click if the region is missed object and a negative click if it is wrongly included background. The
+decoder returns its best of three masks for the first click and a single mask afterwards, with the previous mask logits
+fed back as a prompt. We report the mean number of clicks needed to reach 85\% IoU (NoC@85) with at most five clicks; an
+object that has not reached 85\% after five clicks counts as six. Because the cap is lower than the usual twenty, our
+absolute numbers are not comparable with published NoC tables; every comparison in this report is between caches under
+the same protocol.
+
+\paragraph{Statistics.}
+Every comparison is paired: both caches are evaluated on the same objects with the same first click. We report the mean
+difference in clicks with a 95\% percentile bootstrap interval~\citep{efron1979bootstrap} from 10,000 resamples of whole images, since objects in
+one image are not independent. In the text, intervals follow the estimate in square brackets.
+
+\paragraph{Baselines.}
+(i) The uncompressed FP16 cache. (ii) Scalar quantization of all 256 channels with 1 to 4 bits per value. (iii) PCA with
+the top $k$ coefficients stored as 2-bit scalar codes and packed losslessly; $k = 32$ uses the same 8 bytes per
+position as our main setting. (iv) For the cost comparison, storing only the JPEG and re-running the encoder.
+
+\section{Results}
+
+\subsection{Clicks against stored bytes}
+
+\begin{figure}[t]
+  \centering
+  \begin{minipage}[c]{0.60\linewidth}
+    \includegraphics[width=\linewidth]{../figures/rate_clicks_plain.pdf}
+  \end{minipage}\hfill
+  \begin{minipage}[c]{0.38\linewidth}
+    \includegraphics[width=\linewidth]{../figures/success_plain.pdf}
+  \end{minipage}
+  \caption{Left: clicks to reach 85\% IoU against the size of the cache (first held-out set, <<N1>> objects, no clean-up
+  filter). Sizes are real packed files. Right: share of objects that have reached 85\% IoU after each click at a matched
+  unpacked size (second held-out set, <<N2>> objects, no clean-up filter).}
+  \label{fig:rate}
+\end{figure}
+
+Figure~\ref{fig:rate} (left) shows clicks against cache size. Scalar quantization of the raw channels is close to the
+uncompressed cache at 2 bits (<<RAW2>> against <<FP1>> clicks) and cannot go below one bit per value, which is 6\% of the
+original size. PCA with scalar codes reaches much smaller sizes at a steep cost in clicks. Our codec lies below the PCA
+curve at every size, and at <<R8>>$\times$ compression it is close to the uncompressed cache. Read horizontally, our
+<<KB2>>~KiB cache (<<V1_O2>> clicks) is close to the PCA baseline at <<PCAKB>>~KiB (<<V1_PCA8>> clicks), which is six
+times the size.
+
+\begin{table}[t]
+  \caption{Basis and quantizer at matched unpacked size: 8 bytes per position (32~KiB) before packing, second held-out set (<<N2>>
+  objects), no clean-up filter. Packed sizes were measured for the caches used in the other experiments. ``Ours saves'' is the paired difference in clicks between the row and our codec; positive
+  means our codec needs fewer clicks. ``1 click'' is the share of objects that reach 85\% IoU with the first click.}
+  \label{tab:grid}
+  \centering
+  \small
+  \begin{tabular}{lrrrr}
+    \toprule
+    Cache & Packed KiB & Clicks & 1 click (\%) & Ours saves [95\% CI] \\
+    \midrule
+<<GRID_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:grid} compares the two design choices at a matched unpacked size on a fresh set of images. Against the PCA baseline
+our codec saves <<VS_SCALAR_CI>> clicks per object. Both choices contribute. With the PCA basis, replacing scalar codes
+by vector codebooks saves <<VEC>>. With vector codebooks, replacing the PCA basis by the decoder-aware one saves a
+further <<BASIS>>. Figure~\ref{fig:rate} (right) shows the same comparison per click: with the first click
+<<S1_OURS>>\% of objects are finished with our cache, against <<S1_FP>>\% with the uncompressed cache and <<S1_PCA>>\%
+with PCA; after five clicks the shares are <<S5_OURS>>\%, <<S5_FP>>\% and <<S5_PCA>>\%. Without the clean-up filter the
+codec still costs <<COST_NOFILT>> clicks against FP16, which is the gap the filter addresses.
+
+\subsection{With the clean-up filter}
+
+\begin{table}[t]
+  \caption{The clean-up filter, on the fourth held-out set (<<N4>> objects), used once. Sizes are mean packed file sizes on the second held-out set.
+  ``Cost'' is the paired difference in clicks against the uncompressed cache.}
+  \label{tab:filter}
+  \centering
+  \small
+  \begin{tabular}{lrrrrr}
+    \toprule
+    & & & \multicolumn{2}{c}{Clicks to 85\% IoU} & \\
+    \cmidrule(lr){4-5}
+    Cache & KiB & Ratio & No filter & With filter & Cost vs.\ FP16 [95\% CI] \\
+    \midrule
+<<FILT_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:filter} is the main result. With the filter, the <<KB8>>~KiB cache needs <<O8F>> clicks per object against
+<<FP4>> for the uncompressed cache, a cost of <<C8CI>>, or about <<PCT8>>\% more clicks. The same setting on the third
+held-out set (<<N3>> objects, FP16 at <<FP3>> clicks) costs <<C8V3>>, so the two independent measurements agree. At
+<<KB4>>~KiB, <<R4>>$\times$ smaller than FP16, the filter takes the cache from <<O4N>> to <<O4F>> clicks, a cost of
+<<C4CI>>. At <<KB2>>~KiB (<<R2>>$\times$) the cost is <<C2CI>>, and the cache still saves <<V2SCALAR>> clicks over the
+PCA baseline, which uses <<XBYTES>> times the bytes.
+
+The filter matters more the smaller the cache: it saves <<F8>> clicks at <<KB8>>~KiB and <<F2>> at <<KB2>>~KiB
+(Table~\ref{tab:ablation}). The larger filter adds nothing at <<KB8>>~KiB (<<BIG8>>), which is why the main setting keeps the smaller one.
+
+\subsection{Transfer to other datasets}
+
+\begin{table}[t]
+  \caption{Transfer with nothing refitted: the codec fitted on COCO, at <<KB8>>~KiB and without the clean-up filter, on
+  three interactive segmentation benchmarks. Clicks to reach 85\% IoU.}
+  \label{tab:transfer}
+  \centering
+  \small
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    Dataset & Objects & FP16 & PCA & Ours & Ours saves over PCA & Cost against FP16 \\
+    \midrule
+<<TR_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:transfer} applies the codec, exactly as fitted on COCO, to three other datasets before applying any clean-up filter. Its point estimates are lower than those of
+the PCA baseline on all three. On DAVIS the saving is the largest and the cost against the uncompressed cache is
+<<DAVIS_COST>>. On GrabCut the interval of the saving includes zero: the set has 50 objects that take about 1.4 clicks
+each, which leaves little room for a difference.
+
+\subsection{Ablations}
+
+\begin{table}[t]
+  \caption{Clicks saved by each design choice. Basis and quantizer comparisons match unpacked size. ``Set'' is the
+  held-out set the comparison was run on. Above the line are the parts of the codec; below it are alternatives we tested.}
+  \label{tab:ablation}
+  \centering
+  \small
+  \begin{tabular}{llr}
+    \toprule
+    Change & Set & Clicks saved [95\% CI] \\
+    \midrule
+<<ABL_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation} collects the paired comparisons behind each design choice. The first two rows repeat on the
+first held-out set, and pooled over both sets they are <<VEC_POOL>> for vector codebooks and <<BASIS_POOL>> for the
+decoder-aware basis (Appendix~\ref{app:replication}). The decoder-aware basis also helps with scalar codes
+(<<BASIS_SCALAR>>), so its value does not depend on the quantizer.
+
+\subsection{Image regions and corrective clicks}
+\label{sec:regions}
+
+\paragraph{Region allocation.}
+We divided the grid into $8 \times 8$ tiles and trained a ridge regressor on the fitting images to rank the tiles of an
+image from statistics of its embedding, with labels from recorded correction calls. Highly ranked tiles are stored with
+more coefficients and the rest with fewer, at the same unpacked size as the uniform PCA baseline. On the second held-out
+set the ranking saves <<TILE_UNI>> clicks over uniform allocation, but the same ranker trained on first-click calls does
+equally well (difference <<TILE_FIRST>>), and our codec with uniform allocation saves a further <<VQ_TILE>> at the same
+unpacked size. On top of our codec, with 12 groups in the highest-ranked tiles and 6 in the others, the learned ranking saves
+<<RANK_NEST>> over uniform allocation with the same codebooks and a ranking with access to the true object saves
+<<ORACLE_NEST>>, so this axis has little headroom. Against the uniform 8-byte codec of Table~\ref{tab:grid} the ranked
+cache saves only <<RANK_VQ>>.
+
+\paragraph{Corrective clicks as the signal.}
+Accumulating the sensitivity matrix on correction calls instead of first-click calls is worth <<CORRSENS>> clicks pooled
+over two sets, and the interval on the second set alone includes zero (Appendix~\ref{app:replication}). We also trained
+the clean-up filter through the frozen decoder, distilling the full-precision masks along recorded click trajectories.
+Supervision from corrections and from first clicks differ by <<CORRFILT>>, and training through the decoder is not
+better than training on the feature error alone (<<DEC4>> at <<KB4>>~KiB).
+
+Taken together, \emph{which directions} of the embedding are stored matters far more than \emph{which regions} receive
+the bytes or which clicks supply the signal.
+
+\subsection{Cost on a CPU}
+
+\begin{table}[t]
+  \caption{Cost on an Apple M6 CPU (Mac mini, four threads, PyTorch), medians over 100 images. ``Re-run encoder'' stores
+  the JPEG and recomputes the embedding whenever the image is opened. Ours is the <<KB8>>~KiB setting
+  with its filter. Its reopen estimate is the sum of the packed-cache and filter medians.}
+  \label{tab:cost}
+  \centering
+  \small
+  \begin{tabular}{lrrr}
+    \toprule
+    & FP16 cache & Re-run encoder & Ours \\
+    \midrule
+<<COST_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+For the <<KB8>>~KiB cache, reading the file, range decoding and reconstructing the embedding take a median of
+<<UNPACK>>~ms. The filter adds a median of <<FILT_MS>>~ms. The combined estimate is <<REOPEN>>~ms versus
+<<ENC>>~ms to rerun the encoder. Decoding the unpacked vector cache takes <<REOPEN_RAW>>~ms. Peak memory is
+within 1\% of the FP16 cache, and time per click is unchanged. Writing the packed cache after encoding takes
+<<WRITE_MS>>~ms. The <<KB8>>~KiB configuration stores <<SHARED>>~MiB once for all images: the transform
+(<<SH_TF>>~KiB), codebooks (<<SH_CB>>~KiB), context model (<<SH_CTX>>~KiB) and filter (<<SH_F>>~KiB).
+For the <<KB4>>~KiB configuration, the larger filter alone takes <<SH_FBIG>>~MiB of shared storage and
+<<FILT_BIG_MS>>~ms per image. The timing experiment measures that filter separately.
+
+\section{Discussion and limitations}
+\label{sec:limits}
+
+Several limits apply. \textbf{Clicks are simulated.} The simulated annotator clicks at the center of the largest error,
+and real annotators are less precise~\citep{antonov2024rclicks}. The transfer experiments use the same simulated clicking
+policy. \textbf{One model.} We tested EfficientViT-SAM-L0 only. The method needs nothing
+beyond gradients through the mask decoder, but the basis and codebooks have to be fitted per model. \textbf{Five clicks.}
+The cap of five clicks keeps the evaluation affordable on one machine and makes our absolute numbers lower than
+published NoC values. \textbf{Decoding speed.} The range decoder is plain Python and dominates the time to reopen an
+image. \textbf{Shared parameters.} The <<SHARED>>~MiB of shared parameters is repaid after one image at 2~MiB per image,
+but it has to be shipped to every client. With more time, we would run a study with human annotators, repeat the
+experiments on a second SAM model, and port the range decoder to native code.
+
+\section{Conclusion}
+
+The low per-image storage cost is most useful in a workflow that reopens many images and can share the codec
+parameters across them. In our CPU benchmark, the <<KB8>>~KiB cache traded a slower reopen than FP16 for a much
+smaller file and an estimated reopen time well below recomputing the embedding.
+
+\begin{samepage}
+\section*{Team contributions}
+
+\textbf{David Delatorre} designed the codec, using random probes over 4,617 recorded corrections to estimate decoder
+sensitivity, tuning the weighted PCA basis on 150 images, and fitting the product-quantization codebooks.
+He implemented the context model, tuned its neighbor weights, and used the \texttt{constriction} range coder
+with anti-diagonal ordering, then trained the 0.2M- and 1.4M-weight clean-up filters in decoder-aware coordinates.
+
+\textbf{Kedus Yared} developed the simulated annotator and NoC@85 evaluation, recorded the decoder calls for the
+sensitivity estimate, and implemented the FP16, raw-channel scalar and Lloyd--Max PCA baselines.
+He managed the four disjoint held-out evaluations after settings were frozen, computed paired bootstrap intervals
+by resampling whole images, ran the transfer and CPU benchmarks, and developed \texttt{run\_all.sh} and verified
+its results in a second run from a fresh clone.
+
+\end{samepage}
+
+\section*{Code and demo}
+Code, the fitted codec, the result files behind every number in this report and a single script that reproduces them
+(\texttt{run\_all.sh}) are available at \url{https://github.com/limitedcoffeetime/one-more-click}. A second complete
+run of that script from a fresh clone, about four hours on one Mac, reproduced every click count in this report within
+0.02 and every paired difference and interval bound within 0.04; fitting on the Apple GPU is not bit-exact. The repository
+also contains a live demo (\texttt{demo/app.py}): a local web page that sends the same clicks to four caches of an
+image (the uncompressed cache, the PCA baseline, and ours at <<KB8>>~KiB and <<KB4>>~KiB) and shows the four masks side by side with
+the real file sizes and reopening times. A demo video of the simulated annotator on the three caches is at
+\url{https://github.com/limitedcoffeetime/one-more-click/blob/main/demo/demo.mp4}.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+
+\section{Implementation details}
+\label{app:details}
+
+\begin{table}[h]
+  \caption{Codebook layouts. Each group has a 256-entry codebook and costs one byte per position. Packed sizes are means
+  over the second held-out set.}
+  \label{tab:layouts}
+  \centering
+  \small
+  \begin{tabular}{rrlr}
+    \toprule
+    Bytes per position & Coefficients kept & Coefficients per group & KiB per image, packed \\
+    \midrule
+<<LAYOUT_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Sensitivity.} Decoder calls are recorded by running the simulated annotator on the uncompressed embeddings of
+the 850 fitting images. Each call is replayed with its prompts and incoming mask logits, with two Gaussian probes. $G$
+uses the 4,617 correction calls. A second matrix from the 1,539 first-click calls is used only for the comparison in
+Section~\ref{sec:regions}.
+
+\paragraph{Codebooks.} $k$-means with 256 entries and 30 iterations per group, on 2,000 random positions from each of 600
+fitting images (1.2M vectors). Table~\ref{tab:layouts} lists the layouts, which were chosen on the tuning images.
+
+\paragraph{Context model.} One prior and one $256 \times 256$ conditional table per group, fitted on 650 fitting images,
+with the exponents $\beta_n$ chosen on 100 others. Tables are stored as 8-bit log-probabilities. Coding uses the range
+coder of \texttt{constriction}.
+
+\paragraph{Clean-up filter.} AdamW with weight decay $10^{-4}$, a one-cycle learning-rate schedule with peak
+$2 \times 10^{-3}$, 2,000 steps, batches of 8 images, and random horizontal flips. The loss is the mean squared error
+between the filtered and the original embedding after multiplication by $A^{1/2}U$. Weights are stored in FP16.
+
+\paragraph{PCA baseline.} A PCA basis fitted on the fitting images. The top $k$ coefficients are divided by their
+per-image standard deviation, which is stored as side information, and quantized with a shared 2-bit Lloyd--Max
+codebook. The indices are packed with a context model of the same form as ours.
+
+\paragraph{Timing.} PyTorch on four CPU threads, 100 images, medians. ``Re-run encoder'' includes JPEG decoding and
+preprocessing. Peak memory is the maximum resident set size of a fresh process for each mode.
+
+\section{Rate tables and replication}
+\label{app:replication}
+Table~\ref{tab:rates} lists the clicks at every cache size on the two held-out sets used for the rate curve and for
+the comparison at matched unpacked size, and Table~\ref{tab:replication} repeats the paired comparisons on both.
+
+\begin{table}[h]
+  \caption{Clicks to reach 85\% IoU for every size, without the clean-up filter, on the first and second held-out sets.
+  Packed sizes are means over the second set. Scalar quantization of the raw channels was run on the first set only and
+  is not packed.}
+  \label{tab:rates}
+  \centering
+  \small
+  \begin{tabular}{llrrrr}
+    \toprule
+    Codec & Per position & KiB & Smaller by & Clicks, 1st set & Clicks, 2nd set \\
+    \midrule
+<<RATE_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \caption{The comparisons of Table~\ref{tab:grid} and Table~\ref{tab:ablation} on the first held-out set (<<N1>>
+  objects), the second (<<N2>> objects), and pooled. Clicks saved by the first-named option, with 95\% intervals.}
+  \label{tab:replication}
+  \centering
+  \small
+  \setlength{\tabcolsep}{2.4pt}
+  \begin{tabular}{lrrr}
+    \toprule
+    Comparison & 1st set & 2nd set & Pooled \\
+    \midrule
+<<REP_ROWS>>    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Reproducibility}
+\texttt{./run\_all.sh} downloads the checkpoint, the COCO annotations, the 3,000 sampled COCO images and the three
+transfer sets (about 1~GB), fits every component, runs every evaluation and regenerates the figures. It takes about four
+hours on an Apple-silicon Mac using the built-in GPU through PyTorch MPS. All sampling is seeded.
+
+\end{document}

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One More Click: side-by-side demo</title>
+<style>
+  body { margin: 24px auto; padding: 0 20px; max-width: 1500px; font: 15px/1.4 Helvetica, Arial, sans-serif; color: #000; background: #fff; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p { margin: 0 0 12px; }
+  #bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #thumbs img { height: 52px; margin-right: 6px; vertical-align: middle; cursor: pointer; outline: 1px solid #999; }
+  #thumbs img.on { outline: 3px solid #000; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  th, td { border: 1px solid #999; padding: 4px 8px; text-align: left; vertical-align: top; }
+  thead th { font-size: 16px; }
+  th.label { width: 150px; font-weight: normal; }
+  td { font-family: Menlo, Consolas, monospace; font-size: 13px; }
+  td.img { padding: 0; }
+  .view { position: relative; cursor: crosshair; user-select: none; }
+  .view img { display: block; width: 100%; }
+  .dot { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 50%; border: 2px solid #fff; pointer-events: none; }
+  .dot.pos { background: #0a0; } .dot.neg { background: #d00; }
+  #hint { margin-top: 10px; font-family: Menlo, Consolas, monospace; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>One More Click: side-by-side demo</h1>
+<p>Four caches of the same SAM image embedding receive the same clicks. Click an object in any image to segment it.
+Shift-click or right-click marks background.</p>
+<p id="bar">
+  <span id="thumbs"></span>
+  <input type="file" id="file" accept="image/*">
+  <button id="undo">Undo click</button>
+  <button id="reset">Clear clicks</button>
+  <span id="status">Loading</span>
+</p>
+<table>
+  <thead><tr id="names"><th class="label"></th></tr></thead>
+  <tbody>
+    <tr id="r-size"><th class="label">file size</th></tr>
+    <tr id="r-ratio"><th class="label">smaller by</th></tr>
+    <tr id="r-method"><th class="label">compression</th></tr>
+    <tr id="r-stored"><th class="label">stored per grid position</th></tr>
+    <tr id="r-reopen"><th class="label">time to reopen</th></tr>
+    <tr id="r-iou"><th class="label">mask IoU with full cache</th></tr>
+    <tr id="r-img"><th class="label">mask</th></tr>
+  </tbody>
+</table>
+<p id="hint"></p>
+<script>
+const $ = (id) => document.getElementById(id);
+let clicks = [], size = null, busy = false;
+
+function fmtBytes(b) { return b >= 1048576 ? (b / 1048576).toFixed(0) + " MB" : (b / 1024).toFixed(b < 10240 ? 1 : 0) + " KB"; }
+
+// Replace the cells of one table row, keeping its label.
+function fill(id, cells, tag) {
+  const tr = $(id);
+  while (tr.children.length > 1) tr.removeChild(tr.lastChild);
+  cells.forEach((html) => { const c = document.createElement(tag || "td"); c.innerHTML = html; tr.appendChild(c); });
+  return tr;
+}
+
+function render(res) {
+  size = { w: res.width, h: res.height };
+  const cs = res.caches;
+  fill("names", cs.map((c) => c.name), "th");
+  fill("r-size", cs.map((c) => fmtBytes(c.bytes)));
+  fill("r-ratio", cs.map((c, j) => j === 0 ? "1x" : Math.round(c.ratio) + "x"));
+  fill("r-method", cs.map((c) => c.tag));
+  fill("r-stored", cs.map((c) => c.detail));
+  fill("r-reopen", cs.map((c) => c.reopen_ms == null ? "-" : c.reopen_ms.toFixed(0) + " ms"));
+  fill("r-iou", cs.map((c, j) => c.agree == null ? "-" : j === 0 ? "reference" : Math.round(100 * c.agree) + "%"));
+  const row = fill("r-img", cs.map((c) => "<div class='view'><img draggable='false' src='data:image/jpeg;base64," + c.jpeg + "'></div>"));
+  row.querySelectorAll("td").forEach((td) => {
+    td.className = "img";
+    const view = td.firstChild;
+    clicks.forEach((k) => {
+      const d = document.createElement("div");
+      d.className = "dot " + (k[2] ? "pos" : "neg");
+      d.style.left = (100 * k[0] / size.w) + "%"; d.style.top = (100 * k[1] / size.h) + "%";
+      view.appendChild(d);
+    });
+    const add = (e, label) => {
+      e.preventDefault();
+      const r = view.getBoundingClientRect();
+      clicks.push([Math.round((e.clientX - r.left) / r.width * size.w), Math.round((e.clientY - r.top) / r.height * size.h), label]);
+      send();
+    };
+    view.addEventListener("click", (e) => add(e, e.shiftKey ? 0 : 1));
+    view.addEventListener("contextmenu", (e) => add(e, 0));
+  });
+  $("status").textContent = clicks.length + (clicks.length === 1 ? " click" : " clicks");
+  $("hint").textContent = "encoder, once per image: " + res.encoder_ms.toFixed(0) + " ms" +
+    (res.click_ms ? " | mask decoder: " + res.click_ms.toFixed(0) + " ms per click per cache" : "") + " | " + res.device;
+}
+
+async function post(path, body, type) {
+  if (busy) return;
+  busy = true; $("status").textContent = "Working";
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": type }, body });
+    if (!r.ok) throw new Error(await r.text());
+    render(await r.json());
+  } catch (e) { $("status").textContent = "Error: " + e.message; }
+  busy = false;
+}
+const send = () => post("/api/clicks", JSON.stringify({ clicks }), "application/json");
+function openExample(name) {
+  clicks = [];
+  document.querySelectorAll("#thumbs img").forEach((i) => i.classList.toggle("on", i.dataset.name === name));
+  post("/api/open", JSON.stringify({ example: name }), "application/json");
+}
+$("undo").onclick = () => { if (clicks.length) { clicks.pop(); send(); } };
+$("reset").onclick = () => { if (clicks.length) { clicks = []; send(); } };
+$("file").onchange = (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  clicks = [];
+  document.querySelectorAll("#thumbs img").forEach((i) => i.classList.remove("on"));
+  post("/api/open", f, "application/octet-stream");
+};
+fetch("/api/examples").then((r) => r.json()).then((names) => {
+  names.forEach((n) => {
+    const i = document.createElement("img");
+    i.src = "/examples/" + n; i.dataset.name = n; i.title = n; i.onclick = () => openExample(n);
+    $("thumbs").appendChild(i);
+  });
+  if (names.length) openExample(names[0]); else $("status").textContent = "Open an image to start";
+});
+</script>
+</body>
+</html>

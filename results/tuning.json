@@ -1,0 +1,32 @@
+{
+ "featset": "stats",
+ "strongest_control": "mix_first@32",
+ "raw_strongest_control": "rawmix_first",
+ "tuning_noc": {
+  "fp16": 3.1580882352941178,
+  "raw_u1": 3.849264705882353,
+  "raw_u2": 3.261029411764706,
+  "raw_u3": 3.172794117647059,
+  "raw_u4": 3.1580882352941178,
+  "rawmix_corr_stats": 3.1654411764705883,
+  "rawmix_corr_full": 3.172794117647059,
+  "rawmix_corr_sem": 3.1580882352941178,
+  "rawmix_first_stats": 3.1470588235294117,
+  "rawmix_first_full": 3.1654411764705883,
+  "rawmix_first_sem": 3.1691176470588234,
+  "rawmix_recon": 3.1691176470588234,
+  "rawmix_random": 3.176470588235294,
+  "pca_u32": 3.9963235294117645,
+  "pca4_u16": 4.150735294117647,
+  "mix_corr_stats@32": 3.8345588235294117,
+  "mix_corr_full@32": 3.8529411764705883,
+  "mix_corr_sem@32": 3.863970588235294,
+  "mix_first_stats@32": 3.8676470588235294,
+  "mix_first_full@32": 3.8529411764705883,
+  "mix_first_sem@32": 3.8529411764705883,
+  "mix_recon@32": 3.8933823529411766,
+  "mix_prior@32": 3.988970588235294,
+  "mix_random@32": 4.294117647058823,
+  "mix_oracle@32": 3.702205882352941
+ }
+}
